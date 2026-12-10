@@ -1,0 +1,326 @@
+[
+  {
+    "project": "Client",
+    "version": "v2",
+    "archive": "Navigation_Manual_v2_SOURCE_ONLY.zip",
+    "files": 10,
+    "excluded": 1,
+    "syntax_errors": [],
+    "status": "historical snapshot; actual field stability not certified"
+  },
+  {
+    "project": "Client",
+    "version": "v3",
+    "archive": "Navigation_Manual_v3.zip",
+    "files": 12,
+    "excluded": 3,
+    "syntax_errors": [],
+    "status": "historical snapshot; actual field stability not certified"
+  },
+  {
+    "project": "Client",
+    "version": "v3.1",
+    "archive": "Navigation_Manual_v3_1.zip",
+    "files": 14,
+    "excluded": 4,
+    "syntax_errors": [],
+    "status": "historical snapshot; actual field stability not certified"
+  },
+  {
+    "project": "Client",
+    "version": "v3.1.1",
+    "archive": "Navigation_Manual_v3_1_1.zip",
+    "files": 15,
+    "excluded": 5,
+    "syntax_errors": [],
+    "status": "historical snapshot; actual field stability not certified"
+  },
+  {
+    "project": "Client",
+    "version": "v3.2",
+    "archive": "Navigation_Manual_v3_2.zip",
+    "files": 15,
+    "excluded": 2,
+    "syntax_errors": [],
+    "status": "historical snapshot; actual field stability not certified"
+  },
+  {
+    "project": "Client",
+    "version": "v3.3",
+    "archive": "Navigation_Manual_v3_3_SOURCE_ONLY.zip",
+    "files": 17,
+    "excluded": 1,
+    "syntax_errors": [],
+    "status": "historical snapshot; actual field stability not certified"
+  },
+  {
+    "project": "Client",
+    "version": "v3.3.1",
+    "archive": "Navigation_Manual_v3_3_1_Companion.zip",
+    "files": 18,
+    "excluded": 2,
+    "syntax_errors": [],
+    "status": "historical snapshot; actual field stability not certified"
+  },
+  {
+    "project": "Client",
+    "version": "v3.3.2",
+    "archive": "Navigation_Manual_v3_3_2.zip",
+    "files": 20,
+    "excluded": 2,
+    "syntax_errors": [],
+    "status": "historical snapshot; actual field stability not certified"
+  },
+  {
+    "project": "Client",
+    "version": "v3.4.0",
+    "archive": "Navigation_Manual_v3_4_0.zip",
+    "files": 22,
+    "excluded": 3,
+    "syntax_errors": [],
+    "status": "historical snapshot; actual field stability not certified"
+  },
+  {
+    "project": "Client",
+    "version": "v3.4.1",
+    "archive": "Navigation_Manual_v3_4_1.zip",
+    "files": 22,
+    "excluded": 5,
+    "syntax_errors": [],
+    "status": "historical snapshot; actual field stability not certified"
+  },
+  {
+    "project": "Client",
+    "version": "v3.4.2",
+    "archive": "Navigation_Manual_v3_4_2.zip",
+    "files": 23,
+    "excluded": 6,
+    "syntax_errors": [],
+    "status": "historical snapshot; actual field stability not certified"
+  },
+  {
+    "project": "Client",
+    "version": "v3.4.2.1",
+    "archive": "Navigation_Manual_v3_4_2_1.zip",
+    "files": 24,
+    "excluded": 3,
+    "syntax_errors": [],
+    "status": "historical snapshot; actual field stability not certified"
+  },
+  {
+    "project": "Client",
+    "version": "v3.4.3",
+    "archive": "Navigation_Manual_v3_4_3.zip",
+    "files": 25,
+    "excluded": 4,
+    "syntax_errors": [],
+    "status": "historical snapshot; actual field stability not certified"
+  },
+  {
+    "project": "Client",
+    "version": "v3.4.4",
+    "archive": "Navigation_Manual_v3_4_4_CAN_Optimized.zip",
+    "files": 26,
+    "excluded": 2,
+    "syntax_errors": [],
+    "status": "superseded CAN trial; not stable"
+  },
+  {
+    "project": "Client",
+    "version": "v3.4.4.1",
+    "archive": "Navigation_Manual_v3_4_4_1_CAN_Diagnostics.zip",
+    "files": 30,
+    "excluded": 2,
+    "syntax_errors": [],
+    "status": "historical snapshot; actual field stability not certified"
+  },
+  {
+    "project": "Client",
+    "version": "v3.4.4.2",
+    "archive": "Navigation_Manual_v3_4_4_2_CAN_Paced.zip",
+    "files": 33,
+    "excluded": 2,
+    "syntax_errors": [],
+    "status": "latest recovered candidate; hardware/Windows verification not certified"
+  },
+  {
+    "project": "Server",
+    "version": "v2",
+    "archive": "USV_Manual_Control_v2.zip",
+    "files": 16,
+    "excluded": 4,
+    "syntax_errors": [],
+    "status": "historical snapshot; actual field stability not certified"
+  },
+  {
+    "project": "Server",
+    "version": "v3",
+    "archive": "USV_Manual_Control_v3.zip",
+    "files": 20,
+    "excluded": 2,
+    "syntax_errors": [],
+    "status": "historical snapshot; actual field stability not certified"
+  },
+  {
+    "project": "Server",
+    "version": "v3.1",
+    "archive": "USV_Manual_Control_v3_1.zip",
+    "files": 20,
+    "excluded": 2,
+    "syntax_errors": [],
+    "status": "historical snapshot; actual field stability not certified"
+  },
+  {
+    "project": "Server",
+    "version": "v3.2",
+    "archive": "USV_Manual_Control_v3_2.zip",
+    "files": 27,
+    "excluded": 2,
+    "syntax_errors": [],
+    "status": "historical snapshot; actual field stability not certified"
+  },
+  {
+    "project": "Server",
+    "version": "v3.3",
+    "archive": "USV_Manual_Control_v3_3_SOURCE_ONLY.zip",
+    "files": 28,
+    "excluded": 1,
+    "syntax_errors": [],
+    "status": "historical snapshot; actual field stability not certified"
+  },
+  {
+    "project": "Server",
+    "version": "v3.4",
+    "archive": "USV_Manual_Control_v3_4_SOURCE_ONLY.zip",
+    "files": 30,
+    "excluded": 1,
+    "syntax_errors": [],
+    "status": "historical snapshot; actual field stability not certified"
+  },
+  {
+    "project": "Server",
+    "version": "v3.4.1",
+    "archive": "USV_Manual_Control_v3_4_1.zip",
+    "files": 32,
+    "excluded": 3,
+    "syntax_errors": [],
+    "status": "historical snapshot; actual field stability not certified"
+  },
+  {
+    "project": "Server",
+    "version": "v3.4.2",
+    "archive": "USV_Manual_Control_v3_4_2.zip",
+    "files": 34,
+    "excluded": 2,
+    "syntax_errors": [],
+    "status": "historical snapshot; actual field stability not certified"
+  },
+  {
+    "project": "Server",
+    "version": "v3.4.3",
+    "archive": "USV_Manual_Control_v3_4_3_BUILD_FIX.zip",
+    "files": 36,
+    "excluded": 25,
+    "syntax_errors": [],
+    "status": "historical snapshot; actual field stability not certified"
+  },
+  {
+    "project": "Server",
+    "version": "v3.5.0",
+    "archive": "USV_Manual_Control_v3_5_0.zip",
+    "files": 41,
+    "excluded": 6,
+    "syntax_errors": [],
+    "status": "historical snapshot; actual field stability not certified"
+  },
+  {
+    "project": "Server",
+    "version": "v3.5.1",
+    "archive": "USV_Manual_Control_v3_5_1.zip",
+    "files": 44,
+    "excluded": 17,
+    "syntax_errors": [],
+    "status": "historical snapshot; actual field stability not certified"
+  },
+  {
+    "project": "Server",
+    "version": "v3.5.2",
+    "archive": "USV_Manual_Control_v3_5_2.zip",
+    "files": 46,
+    "excluded": 21,
+    "syntax_errors": [],
+    "status": "historical snapshot; actual field stability not certified"
+  },
+  {
+    "project": "Server",
+    "version": "v3.5.2.1",
+    "archive": "USV_Manual_Control_v3_5_2_1.zip",
+    "files": 48,
+    "excluded": 31,
+    "syntax_errors": [],
+    "status": "historical snapshot; actual field stability not certified"
+  },
+  {
+    "project": "Server",
+    "version": "v3.5.3",
+    "archive": "USV_Manual_Control_v3_5_3.zip",
+    "files": 49,
+    "excluded": 41,
+    "syntax_errors": [],
+    "status": "historical snapshot; actual field stability not certified"
+  },
+  {
+    "project": "Server",
+    "version": "v3.5.3.1",
+    "archive": "USV_Manual_Control_v3_5_3_1.zip",
+    "files": 50,
+    "excluded": 53,
+    "syntax_errors": [],
+    "status": "historical snapshot; actual field stability not certified"
+  },
+  {
+    "project": "Server",
+    "version": "v3.5.3.2",
+    "archive": "USV_Manual_Control_v3_5_3_2.zip",
+    "files": 53,
+    "excluded": 54,
+    "syntax_errors": [],
+    "status": "historical snapshot; actual field stability not certified"
+  },
+  {
+    "project": "Server",
+    "version": "v3.5.3.3",
+    "archive": "USV_Manual_Control_v3_5_3_3.zip",
+    "files": 56,
+    "excluded": 62,
+    "syntax_errors": [],
+    "status": "historical snapshot; actual field stability not certified"
+  },
+  {
+    "project": "Server",
+    "version": "v3.5.3.4",
+    "archive": "USV_Manual_Control_v3_5_3_4.zip",
+    "files": 59,
+    "excluded": 68,
+    "syntax_errors": [],
+    "status": "historical snapshot; actual field stability not certified"
+  },
+  {
+    "project": "Server",
+    "version": "v3.5.3.5",
+    "archive": "USV_Manual_Control_v3_5_3_5.zip",
+    "files": 61,
+    "excluded": 72,
+    "syntax_errors": [],
+    "status": "historical snapshot; actual field stability not certified"
+  },
+  {
+    "project": "Server",
+    "version": "v3.5.3.6",
+    "archive": "USV_Manual_Control_v3_5_3_6.zip",
+    "files": 63,
+    "excluded": 87,
+    "syntax_errors": [],
+    "status": "latest recovered candidate; hardware/Windows verification not certified"
+  }
+]
