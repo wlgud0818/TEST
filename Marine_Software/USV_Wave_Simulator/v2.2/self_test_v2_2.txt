@@ -1,0 +1,35 @@
+[PASS] Sea State 0 -> all angles remain exactly 0
+[PASS] Sea State 0 -> no wave excitation
+[PASS] oblique waves excite rotational motion
+[PASS] oblique waves can excite yaw
+[PASS] all solutions finite
+[PASS] head seas: symmetric roll = 0
+[PASS] head seas: symmetric yaw = 0
+[PASS] head seas: pitch response exists
+[PASS] beam seas: symmetric pitch = 0
+[PASS] beam seas: symmetric yaw = 0
+[PASS] beam seas: roll response exists
+[PASS] forward speed: encounter frequency for following seas
+[PASS] forward speed: head seas increase encounter frequency
+[PASS] earth-fixed wave invariant under U=0/10 m/s at t=0 s
+[PASS] encounter wave equals sampling physical sea at moving hull, t=0 s
+[PASS] earth-fixed wave invariant under U=0/10 m/s at t=1 s
+[PASS] encounter wave equals sampling physical sea at moving hull, t=1 s
+[PASS] earth-fixed wave invariant under U=0/10 m/s at t=3.17 s
+[PASS] encounter wave equals sampling physical sea at moving hull, t=3.17 s
+[PASS] earth-fixed wave invariant under U=0/10 m/s at t=9 s
+[PASS] encounter wave equals sampling physical sea at moving hull, t=9 s
+[PASS] encounter frequency responds to vessel forward speed
+[PASS] vessel rotational response can change while absolute sea remains invariant
+[PASS] at same mass and L/B twin hulls have greater assumed draft
+[PASS] twin-hull geometry has separated, narrower demi-hulls
+[PASS] monohull/twin-hull hydrostatic restoring differs
+[PASS] monohull/twin-hull wave excitation differs
+[PASS] decreasing catamaran mass reduces draft
+[PASS] changing mass modifies the catamaran's moments of inertia
+[PASS] vessel: sea state 0 has zero motion
+[PASS] vessel: head wave symmetry -> no roll/yaw
+[PASS] catamaran: sea state 0 has zero motion
+[PASS] catamaran: head wave symmetry -> no roll/yaw
+[PASS] 252 vessel/catamaran sea-state/direction/speed cases integrate stably
+TESTS OK: 34 assertions, 252 parameter combinations.
