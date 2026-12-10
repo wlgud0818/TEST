@@ -1,0 +1,9 @@
+# Core application: Python 3.10+, Tkinter supplied by python.org Windows installer.
+# Offline HYPACK-compatible chart overlays (install before using chart import):
+pillow>=10.0,<13
+pyproj>=3.5,<4
+pyshp>=2.3,<3
+# DXF importer only (optional; included in Windows .exe built using the .bat scripts):
+ezdxf>=1.1,<2
+# For Windows EXE building:
+# pyinstaller>=6

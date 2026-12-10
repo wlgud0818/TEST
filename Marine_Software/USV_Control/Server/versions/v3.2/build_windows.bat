@@ -1,0 +1,18 @@
+@echo off
+setlocal
+cd /d "%~dp0"
+py -3 -m pip install -r requirements.txt
+if errorlevel 1 goto :failed
+py -3 -m pip install pyinstaller
+if errorlevel 1 goto :failed
+py -3 -m unittest discover -s tests -v
+if errorlevel 1 goto :failed
+py -3 -m PyInstaller --noconfirm --clean --onefile --windowed --name USV_Manual_Control_v3_2 --collect-all pyproj --collect-submodules PIL --hidden-import shapefile --collect-submodules ezdxf app.py
+if errorlevel 1 goto :failed
+echo EXE: %~dp0dist\USV_Manual_Control_v3_2.exe
+pause
+exit /b 0
+:failed
+echo Installation, test or EXE build failed.
+pause
+exit /b 1

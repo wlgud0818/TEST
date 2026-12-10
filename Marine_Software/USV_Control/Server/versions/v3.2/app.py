@@ -1,0 +1,628 @@
+"""USV Manual Control v3.2: TCP client, multi-key, operator route and 10 Hz logger.
+
+No WP/DP, no target-heading UI or autopilot. All machine commands continue to
+use the exact original 47-byte wire protocol (and 55-byte B1 telemetry).
+"""
+from __future__ import annotations
+
+from datetime import datetime
+import math
+import os
+import sys
+import subprocess
+import time
+import tkinter as tk
+from tkinter import ttk, messagebox, filedialog, simpledialog
+
+from control import CONTROL_KEYS, ManualController, Settings
+from data_logger import DataLogger
+from map_view import MapCanvas
+from chart_layers import load_chart
+from protocol import display_float, stop_packet
+from transport import TcpTransport
+
+NAVY = '#101f33'
+BG = '#f1f5f9'
+WHITE = '#ffffff'
+TEXT = '#14263e'
+DIM = '#64748b'
+TEAL = '#0f766e'
+BLUE = '#2563eb'
+DANGER = '#b91c1c'
+BORDER = '#d9e2ed'
+
+
+def lbl(parent: tk.Misc, text: str = '', *, size: int = 10,
+        bold: bool = False, color: str = TEXT, bg: str = WHITE,
+        textvariable: tk.StringVar | None = None, **kwargs) -> tk.Label:
+    return tk.Label(parent, text=text, textvariable=textvariable,
+                    fg=color, bg=bg, font=('맑은 고딕', size, 'bold' if bold else 'normal'),
+                    **kwargs)
+
+
+def button(parent: tk.Misc, text: str, command, *, color=WHITE, fg=TEXT,
+           width: int | None = None) -> tk.Button:
+    kw = {'width': width} if width else {}
+    return tk.Button(parent, text=text, command=command, bg=color, fg=fg,
+                     activebackground='#e2e8f0', activeforeground=TEXT,
+                     relief='flat', cursor='hand2', padx=11, pady=7,
+                     font=('맑은 고딕', 10, 'bold'), **kw)
+
+
+class OperatorApp:
+    def __init__(self, root: tk.Tk) -> None:
+        self.root = root
+        root.title('USV MANUAL CONTROL  |  v3.2')
+        root.configure(bg=BG)
+        root.geometry('1380x940')
+        root.minsize(1070, 860)
+        self.settings = Settings()
+        self.controller = ManualController(self.settings)
+        self.transport = TcpTransport(self.settings.interval_ms)
+        self.host = tk.StringVar(value='192.168.1.1')
+        self.port = tk.StringVar(value='1001')
+        self.speed_limit = tk.StringVar(value=str(self.settings.speed_limit))
+        self.speed_gain = tk.StringVar(value=str(self.settings.speed_gain))
+        self.yaw_ratio = tk.StringVar(value=str(round(self.settings.combined_yaw_ratio * 100)))
+        self.conn_text = tk.StringVar(value='미연결')
+        self.manual_text = tk.StringVar(value='MANUAL OFF')
+        self.axis_vars = {name: tk.StringVar(value='0') for name in ('surge', 'sway', 'heading')}
+        self.telemetry_vars = {name: tk.StringVar(value='--') for name in
+                               ('latitude', 'longitude', 'speed', 'yaw', 'pitch', 'roll',
+                                'thruster_rpm', 'voltage', 'current', 'esc_temperature',
+                                'battery_current', 'satellites')}
+        self.last_telemetry_at: float | None = None
+        self.latest_telemetry = None
+        self.recorder = DataLogger()
+        self.log_status = tk.StringVar(value='● 기록 대기  /  10 Hz')
+        self.waypoint_status = tk.StringVar(value='선택점 0개')
+        self.chart_status = tk.StringVar(value='기본지도: OpenStreetMap / GPS 궤적 최대 60분')
+        self.valid_yaw = False
+        self._connected = False
+        self._exiting = False
+        self._log_count = 0
+        self._key_panels: dict[str, tk.Label] = {}
+        self._buttons: dict[str, tk.Button] = {}
+        self._build()
+        self._update_widgets()
+        root.bind_all('<KeyPress>', self._key_down, add='+')
+        root.bind_all('<KeyRelease>', self._key_up, add='+')
+        root.bind('<FocusOut>', self._focus_out, add='+')
+        root.protocol('WM_DELETE_WINDOW', self._exit)
+        root.after(self.settings.interval_ms, self._control_tick)
+        root.after(70, self._poll_network)
+        root.after(40, self._logging_tick)
+        self._log('준비 완료. TCP 연결 → 텔레메트리 수신 → Manual ON → 키보드 운용')
+
+    def _build(self) -> None:
+        outer = tk.Frame(self.root, bg=BG)
+        outer.pack(fill='both', expand=True)
+
+        top = tk.Frame(outer, bg=NAVY, padx=20, pady=11)
+        top.pack(fill='x')
+        lbl(top, 'USV  |  MANUAL CONTROL', size=18, bold=True,
+            color=WHITE, bg=NAVY).pack(side='left')
+        lbl(top, 'GPS MAP  ·  MULTI-KEY  ·  10 Hz LOG', size=10,
+            color='#9bb1ca', bg=NAVY).pack(side='left', padx=22)
+        self.status_badge = lbl(top, textvariable=self.conn_text, size=10,
+                                bold=True, color='#fca5a5', bg=NAVY)
+        self.status_badge.pack(side='right', padx=(12, 0))
+
+        connection = tk.Frame(outer, bg=WHITE, padx=20, pady=10,
+                              highlightbackground=BORDER, highlightthickness=1)
+        connection.pack(fill='x')
+        lbl(connection, 'USV 서버', bold=True).pack(side='left')
+        self.host_entry = ttk.Entry(connection, width=17, textvariable=self.host)
+        self.host_entry.pack(side='left', padx=(15, 7))
+        lbl(connection, ':').pack(side='left')
+        self.port_entry = ttk.Entry(connection, width=6, textvariable=self.port)
+        self.port_entry.pack(side='left', padx=(5, 13))
+        self._buttons['connect'] = button(connection, 'TCP 연결', self._connect,
+                                          color=BLUE, fg=WHITE)
+        self._buttons['connect'].pack(side='left', padx=3)
+        self._buttons['disconnect'] = button(connection, '연결 해제', self._disconnect,
+                                             color='#e2e8f0')
+        self._buttons['disconnect'].pack(side='left', padx=3)
+        lbl(connection, '47B 명령 송신  /  55B 상태 수신', color=DIM).pack(side='right')
+
+        main = tk.Frame(outer, bg=BG, padx=14, pady=12)
+        main.pack(fill='both', expand=True)
+        main.grid_columnconfigure(0, weight=3, minsize=480)
+        main.grid_columnconfigure(1, weight=2, minsize=380)
+        main.grid_rowconfigure(0, weight=1)
+
+        map_card = tk.Frame(main, bg=WHITE, highlightbackground=BORDER,
+                            highlightthickness=1)
+        map_card.grid(row=0, column=0, sticky='nsew', padx=(0, 9))
+        map_card.grid_columnconfigure(0, weight=1)
+        map_card.grid_rowconfigure(2, weight=1)
+        map_header = tk.Frame(map_card, bg=WHITE, padx=14, pady=8)
+        map_header.grid(row=0, column=0, sticky='ew')
+        lbl(map_header, '실시간 플랫폼 위치 / 자세', size=12, bold=True).pack(side='left')
+        button(map_header, 'GPS 궤적 삭제', lambda: self.map.clear_path(),
+               color='#e2e8f0').pack(side='right', padx=(6, 0))
+        button(map_header, 'GPS 따라가기', lambda: self.map.set_follow(True),
+               color='#dbeafe', fg='#1d4ed8').pack(side='right')
+        button(map_header, '경로 전체 삭제', lambda: self.map.clear_waypoints(),
+               color='#fee2e2', fg='#9f1239').pack(side='right', padx=(6, 0))
+        button(map_header, '마지막 점 취소', lambda: self.map.undo_waypoint(),
+               color='#ffedd5', fg='#9a3412').pack(side='right', padx=(6, 0))
+        lbl(map_header, textvariable=self.waypoint_status, size=9,
+            color='#9a3412').pack(side='right', padx=(0, 10))
+        chart_bar = tk.Frame(map_card, bg='#eef6fc', padx=12, pady=5)
+        chart_bar.grid(row=1, column=0, sticky='ew')
+        button(chart_bar, '지도/해도 불러오기', self._import_chart,
+               color='#dbeafe', fg='#1d4ed8').pack(side='left')
+        button(chart_bar, '기본지도(OSM)', self._restore_osm,
+               color='#ffffff').pack(side='left', padx=(6, 10))
+        lbl(chart_bar, textvariable=self.chart_status, size=9, color=DIM,
+            bg='#eef6fc').pack(side='left')
+        self.map = MapCanvas(map_card, on_waypoint_change=self._waypoint_changed)
+        self.map.grid(row=2, column=0, sticky='nsew')
+        plus = button(self.map, '+', lambda: self.map.set_zoom(self.map.zoom + 1),
+                      color=WHITE, width=2)
+        minus = button(self.map, '−', lambda: self.map.set_zoom(self.map.zoom - 1),
+                       color=WHITE, width=2)
+        plus.place(relx=1, x=-15, y=15, anchor='ne')
+        minus.place(relx=1, x=-15, y=58, anchor='ne')
+        map_foot = tk.Frame(map_card, bg=WHITE, padx=14, pady=5)
+        map_foot.grid(row=3, column=0, sticky='ew')
+        lbl(map_foot, '지도 클릭: 경로 점 추가(주황)  |  드래그: 이동  |  휠: 확대  |  파랑: GPS 60분 궤적',
+            size=9, color=DIM).pack(side='left')
+
+        side = tk.Frame(main, bg=WHITE, highlightbackground=BORDER,
+                        highlightthickness=1, padx=15, pady=11)
+        side.grid(row=0, column=1, sticky='nsew')
+        lbl(side, 'MANUAL  /  직접 조종', size=13, bold=True).pack(anchor='w')
+        lbl(side, 'W/S 전후진     A/D 횡이동     Q/E 좌우 선회',
+            size=9, color=DIM).pack(anchor='w', pady=(2, 8))
+
+        action_row = tk.Frame(side, bg=WHITE)
+        action_row.pack(fill='x', pady=(2, 8))
+        self._buttons['arm'] = button(action_row, 'MANUAL ON', self._arm,
+                                     color=TEAL, fg=WHITE)
+        self._buttons['arm'].pack(side='left', expand=True, fill='x', padx=(0, 4))
+        self._buttons['stop'] = button(action_row, '긴급 정지  STOP', self._emergency_stop,
+                                      color=DANGER, fg=WHITE)
+        self._buttons['stop'].pack(side='left', expand=True, fill='x', padx=(4, 0))
+        switch_row = tk.Frame(side, bg=WHITE)
+        switch_row.pack(fill='x', pady=(0, 8))
+        self._buttons['relay'] = button(switch_row, 'Relay OFF', self._toggle_relay,
+                                       color='#e2e8f0')
+        self._buttons['relay'].pack(side='left', fill='x', expand=True, padx=(0, 6))
+        self._buttons['esc'] = button(switch_row, 'ESC OFF', self._toggle_esc,
+                                     color='#e2e8f0')
+        self._buttons['esc'].pack(side='left', fill='x', expand=True)
+
+        config = tk.Frame(side, bg='#f6f9fc', padx=11, pady=9)
+        config.pack(fill='x', pady=(2, 8))
+        lbl(config, '속도 / 복합 조작 설정', size=10, bold=True, bg='#f6f9fc').grid(
+            row=0, column=0, columnspan=4, sticky='w', pady=(0, 6))
+        for col, (heading, var, width) in enumerate((('Limit', self.speed_limit, 8),
+                                                   ('Gain', self.speed_gain, 7),
+                                                   ('보정 %', self.yaw_ratio, 7))):
+            slot = tk.Frame(config, bg='#f6f9fc')
+            slot.grid(row=1, column=col, sticky='w', padx=(0, 9))
+            lbl(slot, heading, bg='#f6f9fc', size=9, color=DIM).pack(anchor='w')
+            ttk.Entry(slot, textvariable=var, width=width).pack(anchor='w', pady=3)
+        config.grid_columnconfigure(3, weight=1)
+        button(config, '적용', self._apply_settings, color='#dbeafe',
+               fg='#1d4ed8').grid(row=1, column=3, sticky='se')
+
+        keys = tk.Frame(side, bg=WHITE)
+        keys.pack(pady=(1, 8), anchor='center')
+        for key, (r, c) in {'Q':(0,0), 'W':(0,1), 'E':(0,2),
+                             'A':(1,0), 'S':(1,1), 'D':(1,2)}.items():
+            sub = tk.Frame(keys, bg='#e2e8f0', padx=1, pady=1)
+            sub.grid(row=r, column=c, padx=4, pady=3)
+            k = lbl(sub, key, size=16, bold=True, color=TEXT, bg='#eef2f7',
+                    width=5, height=2)
+            k.pack()
+            self._key_panels[key] = k
+        lbl(side, '전진 선회 W+Q/E   |   후진 선회 S+Q/E',
+            size=9, color=TEAL).pack(anchor='center', pady=(0, 1))
+        lbl(side, '대각 이동 W+A/D, S+A/D   |   최대 2키 동시 입력',
+            size=9, color=TEAL).pack(anchor='center', pady=(0, 7))
+
+        axes = tk.Frame(side, bg='#f6f9fc', padx=10, pady=9)
+        axes.pack(fill='x')
+        for col, (name, title) in enumerate((('surge', 'SURGE'), ('sway', 'SWAY'),
+                                            ('heading', 'YAW'))):
+            axes.grid_columnconfigure(col, weight=1)
+            node = tk.Frame(axes, bg='#f6f9fc')
+            node.grid(row=0, column=col, sticky='ew')
+            lbl(node, title, color=DIM, bg='#f6f9fc', size=9).pack()
+            lbl(node, textvariable=self.axis_vars[name], bold=True, size=14,
+                bg='#f6f9fc').pack()
+        self.man_indicator = lbl(side, textvariable=self.manual_text,
+                                  size=10, bold=True, color=DIM)
+        self.man_indicator.pack(anchor='center', pady=(8, 0))
+
+        lower = tk.Frame(outer, bg=BG, padx=14, pady=10)
+        lower.pack(fill='x')
+        lower.grid_columnconfigure(0, weight=3)
+        lower.grid_columnconfigure(1, weight=2)
+        telemetry = tk.Frame(lower, bg=WHITE, padx=12, pady=10,
+                              highlightbackground=BORDER, highlightthickness=1)
+        telemetry.grid(row=0, column=0, sticky='nsew', padx=(0, 9))
+        lbl(telemetry, 'PLATFORM  /  수신 데이터', bold=True, size=11).grid(
+            row=0, column=0, columnspan=6, sticky='w', pady=(0, 5))
+        items = [('latitude','위도'), ('longitude','경도'), ('yaw','Yaw (°)'),
+                 ('speed','속도'), ('pitch','Pitch (°)'), ('roll','Roll (°)'),
+                 ('thruster_rpm','RPM (수신값)'), ('voltage','전압 (V)'),
+                 ('current','전류 (A)'), ('esc_temperature','ESC 온도'),
+                 ('battery_current','배터리 전류'), ('satellites','GNSS 위성')]
+        for i, (key, name) in enumerate(items):
+            r, c = divmod(i, 6)
+            slot = tk.Frame(telemetry, bg=WHITE)
+            slot.grid(row=r+1, column=c, sticky='w', padx=(0, 11), pady=3)
+            telemetry.grid_columnconfigure(c, weight=1)
+            lbl(slot, name, size=8, color=DIM).pack(anchor='w')
+            lbl(slot, textvariable=self.telemetry_vars[key], size=9,
+                bold=True).pack(anchor='w')
+        logs = tk.Frame(lower, bg=WHITE, padx=11, pady=8,
+                        highlightbackground=BORDER, highlightthickness=1)
+        logs.grid(row=0, column=1, sticky='nsew')
+        log_header = tk.Frame(logs, bg=WHITE)
+        log_header.pack(fill='x')
+        lbl(log_header, '운용 로그 / 데이터 기록', bold=True, size=11).pack(side='left')
+        self._buttons['record'] = button(log_header, '●  LOG 시작', self._toggle_recording,
+                                         color='#dcfce7', fg='#166534')
+        self._buttons['record'].pack(side='right', padx=(6, 0))
+        button(log_header, '폴더', self._open_log_directory, color='#e2e8f0').pack(side='right')
+        lbl(logs, textvariable=self.log_status, size=9, color=DIM).pack(anchor='w')
+        self.log_text = tk.Text(logs, height=6, wrap='word', font=('Consolas', 9),
+                                borderwidth=0, relief='flat', bg='#f8fafc',
+                                fg=TEXT, state='disabled')
+        self.log_text.pack(fill='both', expand=True, pady=(5, 0))
+        lbl(outer,
+            '주의: 수신측 Navigation_V2가 미수정 상태이면 W+Q의 Yaw가 무시됩니다. '
+            '추진기 무부하 시험 및 장비측 워치독을 확인하세요.',
+            color=DANGER, size=9, bg=BG).pack(anchor='w', padx=18, pady=(0, 6))
+
+    def _import_chart(self) -> None:
+        """Open only formats actually interpreted by chart_layers, with no CRS guesses."""
+        file=filedialog.askopenfilename(
+            parent=self.root, title='지리참조 지도 / 해도 선택 (HYPACK 호환 형식)',
+            filetypes=[('지원 해도', '*.tif *.tiff *.png *.jpg *.jpeg *.shp *.dxf'),
+                       ('GeoTIFF', '*.tif *.tiff'), ('지리참조 이미지', '*.png *.jpg *.jpeg'),
+                       ('ESRI Shapefile', '*.shp'), ('DXF 해도', '*.dxf'),
+                       ('모든 파일', '*.*')])
+        if not file:
+            self.root.focus_set()
+            return
+        def ask_crs(filename: str):
+            return simpledialog.askstring('해도 좌표계 확인',
+                f'{filename}에 좌표계 정보(.prj / GeoTIFF EPSG)가 없습니다.\n'
+                '해도의 실제 좌표계 EPSG 코드를 입력하세요.\n'
+                '예: EPSG:4326 또는 EPSG:32652\n'
+                '정확한 코드를 모르면 취소하고 HYPACK에서 확인하세요.',
+                parent=self.root)
+        try:
+            chart=load_chart(file,request_crs=ask_crs)
+        except Exception as exc:
+            messagebox.showerror('지도/해도 불러오기 오류', str(exc),parent=self.root)
+            self._log(f'해도 불러오기 실패: {exc}')
+            self.root.focus_set()
+            return
+        self.map.use_chart(chart)
+        self.chart_status.set(f'불러온 해도: {chart.label}  /  {chart.crs}')
+        self._log(f'해도 전환: {chart.path.name}  /  CRS {chart.crs}  /  GPS 궤적 유지')
+        self.root.focus_set()
+
+    def _restore_osm(self) -> None:
+        self.map.use_chart(None)
+        self.chart_status.set('기본지도: OpenStreetMap / GPS 궤적 최대 60분')
+        self._log('기본지도(OSM) 복귀 · GNSS 궤적 및 선택 경로 유지')
+        self.root.focus_set()
+
+    def _log(self, message: str) -> None:
+        self.log_text.configure(state='normal')
+        self.log_text.insert('end', f'[{datetime.now():%H:%M:%S}] {message}\n')
+        self._log_count += 1
+        if self._log_count > 200:
+            self.log_text.delete('1.0', '31.0')
+            self._log_count -= 30
+        self.log_text.see('end')
+        self.log_text.configure(state='disabled')
+
+    def _update_widgets(self) -> None:
+        self._buttons['connect'].configure(state='disabled' if self._connected else 'normal')
+        self._buttons['disconnect'].configure(state='normal' if self._connected else 'disabled')
+        self._buttons['arm'].configure(state='normal' if self._connected else 'disabled',
+                                        text='MANUAL OFF' if self.controller.enabled else 'MANUAL ON',
+                                        bg='#dbeafe' if self.controller.enabled else TEAL,
+                                        fg=TEXT if self.controller.enabled else WHITE)
+        for key in ('relay','esc'):
+            value = self.controller.relay if key == 'relay' else self.controller.esc
+            self._buttons[key].configure(text=f'{key.upper()} {"ON" if value else "OFF"}',
+                                          bg='#c6f6e8' if value else '#e2e8f0')
+        for key, widget in self._key_panels.items():
+            pressed = key in self.controller.pressed
+            widget.configure(bg='#67e8b7' if pressed else '#eef2f7',
+                             fg='#065f46' if pressed else TEXT)
+        self.manual_text.set('●  MANUAL ACTIVE' if self.controller.enabled else '●  MANUAL SAFE / OFF')
+        self.man_indicator.configure(fg=TEAL if self.controller.enabled else DIM)
+
+    def _connect(self) -> None:
+        host = self.host.get().strip()
+        try:
+            port = int(self.port.get())
+            if not host or port < 1 or port > 65535:
+                raise ValueError
+        except ValueError:
+            messagebox.showerror('TCP 설정 오류', '서버 주소 또는 포트를 확인하세요.')
+            return
+        self._emergency_stop(log=False)
+        self.last_telemetry_at = None
+        self.latest_telemetry = None
+        self.valid_yaw = False
+        try:
+            self.transport.connect(host, port)
+            self.conn_text.set('연결 시도 중...')
+            self._log(f'{host}:{port} TCP 접속 시도')
+        except RuntimeError as exc:
+            self._log(str(exc))
+
+    def _disconnect(self) -> None:
+        self._emergency_stop(log=False)
+        self.transport.close()
+        self._log('STOP 송신 요청 → 연결 해제')
+
+    def _arm(self) -> None:
+        if self.controller.enabled:
+            self._emergency_stop()
+            return
+        if not self._connected:
+            self._log('먼저 TCP 연결을 수행하세요.')
+            return
+        if not self.valid_yaw or self.last_telemetry_at is None or time.monotonic() - self.last_telemetry_at > 3.0:
+            self._log('실측 Yaw 수신이 없어 Manual 활성화를 차단했습니다.')
+            messagebox.showwarning('텔레메트리 대기',
+                                   'Navigation_V2 서버로부터 유효한 Yaw(B1) 수신 후 Manual ON 해주세요.')
+            return
+        if not self._apply_settings(log=False):
+            return
+        self.controller.set_enabled(True)
+        self.root.focus_set()
+        self.transport.publish(self.controller.packet(), immediate=True)
+        self._update_widgets()
+        self._log('Manual ON · 전후진 선회 및 대각 이동 동시입력 가능')
+
+    def _emergency_stop(self, log: bool = True) -> None:
+        was_active = self.controller.enabled or bool(self.controller.pressed)
+        self.controller.emergency_stop()
+        self.controller.relay = False
+        self.controller.esc = False
+        for var in self.axis_vars.values():
+            var.set('0')
+        self.transport.publish(stop_packet(), immediate=True)
+        self._update_widgets()
+        if log and was_active:
+            self._log('긴급 STOP · 조종 및 Relay/ESC 논리상태 초기화')
+
+    def _apply_settings(self, log: bool = True) -> bool:
+        try:
+            settings = Settings(speed_limit=int(self.speed_limit.get()),
+                                speed_gain=int(self.speed_gain.get()),
+                                combined_yaw_ratio=float(self.yaw_ratio.get()) / 100.0,
+                                interval_ms=self.settings.interval_ms)
+            settings.validate()
+        except (ValueError, OverflowError) as exc:
+            messagebox.showerror('설정 오류', str(exc))
+            return False
+        self.settings = settings
+        self.controller.settings = settings
+        if log:
+            self._log(f'설정 적용: Limit {settings.speed_limit} / Gain {settings.speed_gain} '
+                      f'/ 복합 보정 {settings.combined_yaw_ratio:.0%}')
+        self.root.focus_set()
+        return True
+
+    def _toggle_relay(self) -> None:
+        if not self.controller.enabled or not self._connected:
+            self._log('Relay는 연결 후 Manual ON 상태에서 변경할 수 있습니다.')
+            return
+        self.controller.relay = not self.controller.relay
+        self.transport.publish(self.controller.packet(), immediate=True)
+        self._update_widgets()
+        self._log(f'Relay {"ON" if self.controller.relay else "OFF"}')
+
+    def _toggle_esc(self) -> None:
+        if not self.controller.enabled or not self._connected:
+            self._log('ESC는 연결 후 Manual ON 상태에서 변경할 수 있습니다.')
+            return
+        self.controller.esc = not self.controller.esc
+        self.transport.publish(self.controller.packet(), immediate=True)
+        self._update_widgets()
+        self._log(f'ESC {"ON" if self.controller.esc else "OFF"}')
+
+    def _key_down(self, event: tk.Event) -> None:
+        if not self.controller.enabled or not self._connected:
+            return
+        if isinstance(event.widget, (tk.Entry, ttk.Entry, tk.Text, ttk.Spinbox)):
+            return
+        key = str(event.keysym).upper()
+        if key in CONTROL_KEYS:
+            was_pressed = key in self.controller.pressed
+            self.controller.key_down(key)
+            if not was_pressed and key in self.controller.pressed:
+                self._log(f'키 입력 +{key}')
+            # Third and further held keys are intentionally ignored.
+            self._update_widgets()
+
+    def _key_up(self, event: tk.Event) -> None:
+        key = str(event.keysym).upper()
+        if key in CONTROL_KEYS:
+            self.controller.key_up(key)
+            # Drop released axes immediately rather than wait for the periodic tick.
+            self.controller.step()
+            self.transport.publish(self.controller.packet(), immediate=True)
+            self._update_widgets()
+
+    def _focus_out(self, event: tk.Event) -> None:
+        if event.widget is self.root:
+            self.root.after(70, self._check_focus)
+
+    def _check_focus(self) -> None:
+        if not self._exiting and self.root.focus_get() is None and self.controller.enabled:
+            self._emergency_stop(log=False)
+            self._log('창 포커스 이탈 → 자동 STOP (재활성화 필요)')
+
+    def _control_tick(self) -> None:
+        if self._exiting:
+            return
+        if self.controller.enabled and (not self.valid_yaw or self.last_telemetry_at is None or
+                                         time.monotonic() - self.last_telemetry_at > 3.0):
+            self._emergency_stop(log=False)
+            self._log('B1 텔레메트리 3초 이상 끊김 → 자동 STOP')
+        self.controller.step()
+        for name in self.axis_vars:
+            self.axis_vars[name].set(str(getattr(self.controller, name)))
+        if self._connected:
+            self.transport.publish(self.controller.packet())
+        self.root.after(self.settings.interval_ms, self._control_tick)
+
+    def _poll_network(self) -> None:
+        if self._exiting:
+            return
+        latest = None
+        for kind, value in self.transport.poll_events():
+            if kind == 'connected':
+                host, port = value
+                self._connected = True
+                self.conn_text.set(f'● 연결됨 · {host}:{port}')
+                self.status_badge.configure(fg='#86efac')
+                self._log('TCP 연결됨 · B1 텔레메트리 수신 대기')
+                self._update_widgets()
+            elif kind == 'disconnected':
+                self._connected = False
+                self._emergency_stop(log=False)
+                self.last_telemetry_at = None
+                self.latest_telemetry = None
+                self.valid_yaw = False
+                self.conn_text.set('● 미연결')
+                self.status_badge.configure(fg='#fca5a5')
+                self._log('TCP 연결 해제 · 조종 비활성화')
+                self._update_widgets()
+            elif kind == 'error':
+                self._log(str(value))
+                if not self.transport.connected:
+                    self.conn_text.set('연결 오류')
+            elif kind == 'telemetry':
+                latest = value
+        if latest is not None:
+            self.latest_telemetry = latest
+            self.last_telemetry_at = time.monotonic()
+            self.valid_yaw = math.isfinite(latest.yaw)
+            if self.valid_yaw:
+                self.controller.set_measured_yaw(latest.yaw)
+            self.map.set_position(latest.latitude, latest.longitude, latest.yaw)
+            for key, var in self.telemetry_vars.items():
+                val = getattr(latest, key)
+                var.set(str(val) if key == 'satellites'
+                        else display_float(val, 6 if key in ('latitude', 'longitude') else 2))
+        self.root.after(70, self._poll_network)
+
+    def _record_context(self):
+        age = (time.monotonic() - self.last_telemetry_at
+               if self.last_telemetry_at is not None else None)
+        # Do not silently pass a very old B1 packet off as a live measurement.
+        telemetry = self.latest_telemetry if age is not None and age <= 3.0 else None
+        return telemetry, age, list(self.map.waypoints.points)
+
+    def _waypoint_changed(self, action, points, changed) -> None:
+        self.waypoint_status.set(f'선택점 {len(points)}개')
+        if changed is not None:
+            self._log(f'지도 경로 {action} · {changed[0]:.7f}, {changed[1]:.7f} · 총 {len(points)}점')
+            detail = f'WAYPOINT_{action} {changed[0]:.7f},{changed[1]:.7f}'
+        else:
+            self._log('지도 경로 전체 삭제')
+            detail = 'WAYPOINT_CLEAR'
+        if self.recorder.recording:
+            try:
+                latest, age, _ = self._record_context()
+                self.recorder.event(detail, latest, telemetry_age_s=age, ordered_points=points)
+            except OSError as exc:
+                self._logging_failed(exc)
+
+    def _toggle_recording(self) -> None:
+        if self.recorder.recording:
+            try:
+                old_path = self.recorder.stop()
+                self._log(f'10 Hz 로그 저장 완료 · {old_path} / {self.recorder.count} samples')
+            except OSError as exc:
+                self._log(f'로그 종료 오류: {exc}')
+            self._update_log_widgets()
+            return
+        try:
+            path = self.recorder.start()
+            latest, age, points = self._record_context()
+            self.recorder.event('RECORDING_START', latest, telemetry_age_s=age, ordered_points=points)
+            self._log(f'10 Hz 로그 기록 시작 · {path}')
+        except OSError as exc:
+            self._logging_failed(exc)
+            return
+        self._update_log_widgets()
+        self.root.focus_set()
+
+    def _update_log_widgets(self) -> None:
+        if self.recorder.recording:
+            self._buttons['record'].configure(text='■  LOG 종료', bg='#fee2e2', fg='#991b1b')
+            self.log_status.set(f'● REC 10 Hz · {self.recorder.count} samples · 날짜/시간/log.txt')
+        else:
+            self._buttons['record'].configure(text='●  LOG 시작', bg='#dcfce7', fg='#166534')
+            self.log_status.set('● 기록 대기  /  10 Hz  ·  날짜/시간/log.txt')
+
+    def _logging_failed(self, exc: Exception) -> None:
+        try: self.recorder.stop()
+        except OSError: pass
+        self._update_log_widgets()
+        self._log(f'로그 저장 실패: {exc}')
+        messagebox.showerror('로그 저장 오류', f'로그 기록이 중지되었습니다.\n{exc}')
+
+    def _logging_tick(self) -> None:
+        if self._exiting:
+            return
+        if self.recorder.recording:
+            try:
+                latest, age, points = self._record_context()
+                if self.recorder.sample_due(time.monotonic(), latest,
+                                            telemetry_age_s=age, ordered_points=points):
+                    self._update_log_widgets()
+            except OSError as exc:
+                self._logging_failed(exc)
+        self.root.after(25, self._logging_tick)
+
+    def _open_log_directory(self) -> None:
+        folder = self.recorder.path.parent if self.recorder.path else self.recorder.base_dir
+        folder.mkdir(parents=True, exist_ok=True)
+        try:
+            if os.name == 'nt':
+                os.startfile(str(folder))  # type: ignore[attr-defined]
+            elif sys.platform == 'darwin':
+                subprocess.Popen(['open', str(folder)])
+            else:
+                subprocess.Popen(['xdg-open', str(folder)])
+        except (OSError, ValueError) as exc:
+            self._log(f'폴더 위치: {folder} ({exc})')
+
+    def _exit(self) -> None:
+        try:
+            self.recorder.stop()
+        except OSError as exc:
+            self._log(f'로그 종료 오류: {exc}')
+        self._emergency_stop(log=False)
+        self.transport.close()
+        self._exiting = True
+        self.root.after(160, self.root.destroy)
+
+
+def main() -> None:
+    root = tk.Tk()
+    OperatorApp(root)
+    root.mainloop()
+
+
+if __name__ == '__main__':
+    main()
