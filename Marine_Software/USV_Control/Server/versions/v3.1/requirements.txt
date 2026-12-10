@@ -1,0 +1,3 @@
+# Runtime: Python 3.10+, Tkinter included in standard Windows Python
+# No third-party packages are needed at runtime.
+# Windows .exe builds need: python -m pip install pyinstaller
