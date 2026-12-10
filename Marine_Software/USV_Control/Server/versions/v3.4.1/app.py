@@ -1,0 +1,992 @@
+"""USV Manual Control v3.4: TCP client, multi-key, operator route and 10 Hz logger.
+
+No WP/DP, no target-heading UI or autopilot. All machine commands continue to
+use the exact original 47-byte wire protocol (and 55-byte B1 telemetry).
+"""
+from __future__ import annotations
+
+from datetime import datetime
+from dataclasses import replace
+import threading
+import queue
+import math
+import os
+import sys
+import subprocess
+import time
+import tkinter as tk
+from tkinter import ttk, messagebox, filedialog, simpledialog
+
+from control import CONTROL_KEYS, ManualController, Settings
+from data_logger import DataLogger
+from map_view import MapCanvas
+from chart_layers import load_chart
+from waypoints import parse_ordered_coordinates
+from protocol import display_float, stop_packet
+from transport import TcpTransport
+from camera_stream import CameraSettings, CameraManager, RTSP_MODES, LABELS, CAMERA_MODEL, MAX_SOURCE_FPS, QUALITY_PRESETS, FPS_OPTIONS, CODEC_OPTIONS, BACKENDS
+from camera_api import apply_camera_profile, CameraConfigError
+
+NAVY = '#101f33'
+BG = '#f1f5f9'
+WHITE = '#ffffff'
+TEXT = '#14263e'
+DIM = '#64748b'
+TEAL = '#0f766e'
+BLUE = '#2563eb'
+DANGER = '#b91c1c'
+BORDER = '#d9e2ed'
+
+
+def lbl(parent: tk.Misc, text: str = '', *, size: int = 10,
+        bold: bool = False, color: str = TEXT, bg: str = WHITE,
+        textvariable: tk.StringVar | None = None, **kwargs) -> tk.Label:
+    return tk.Label(parent, text=text, textvariable=textvariable,
+                    fg=color, bg=bg, font=('맑은 고딕', size, 'bold' if bold else 'normal'),
+                    **kwargs)
+
+
+def button(parent: tk.Misc, text: str, command, *, color=WHITE, fg=TEXT,
+           width: int | None = None) -> tk.Button:
+    kw = {'width': width} if width else {}
+    return tk.Button(parent, text=text, command=command, bg=color, fg=fg,
+                     activebackground='#e2e8f0', activeforeground=TEXT,
+                     relief='flat', cursor='hand2', padx=11, pady=7,
+                     font=('맑은 고딕', 10, 'bold'), **kw)
+
+
+class OperatorApp:
+    def __init__(self, root: tk.Tk) -> None:
+        self.root = root
+        root.title('USV MANUAL CONTROL  |  v3.4.1  ·  PNM-9085RQZ1')
+        root.configure(bg=BG)
+        root.geometry(f'{min(root.winfo_screenwidth()-40, 1870)}x{min(root.winfo_screenheight()-105, 960)}')
+        root.minsize(1430, 790)
+        self.settings = Settings()
+        self.controller = ManualController(self.settings)
+        self.transport = TcpTransport(self.settings.interval_ms)
+        self.host = tk.StringVar(value='192.168.1.1')
+        self.port = tk.StringVar(value='1001')
+        self.speed_limit = tk.StringVar(value=str(self.settings.speed_limit))
+        self.speed_gain = tk.StringVar(value=str(self.settings.speed_gain))
+        self.yaw_ratio = tk.StringVar(value=str(round(self.settings.combined_yaw_ratio * 100)))
+        self.hold_enabled = tk.BooleanVar(value=True)
+        self.hold_strength = tk.StringVar(value=f'{self.settings.hold_kp_ratio_per_degree * 100:.1f}')
+        self.hold_info = tk.StringVar(value='헤딩 유지: INS 수신 대기')
+        self.conn_text = tk.StringVar(value='미연결')
+        self.manual_text = tk.StringVar(value='MANUAL OFF')
+        self.axis_vars = {name: tk.StringVar(value='0') for name in ('surge', 'sway', 'heading')}
+        self.telemetry_vars = {name: tk.StringVar(value='--') for name in
+                               ('latitude', 'longitude', 'speed', 'yaw', 'pitch', 'roll',
+                                'thruster_rpm', 'voltage', 'current', 'esc_temperature',
+                                'battery_current', 'satellites')}
+        self.last_telemetry_at: float | None = None
+        self.latest_telemetry = None
+        self.recorder = DataLogger()
+        self.log_status = tk.StringVar(value='● 기록 대기  /  10 Hz')
+        self.waypoint_status = tk.StringVar(value='선택점 0개')
+        self.chart_status = tk.StringVar(value='기본지도: OpenStreetMap / GPS 궤적 최대 60분')
+        self.valid_yaw = False
+        self._connected = False
+        self._exiting = False
+        self._log_count = 0
+        self._key_panels: dict[str, tk.Label] = {}
+        self._buttons: dict[str, tk.Button] = {}
+        self.camera_manager = CameraManager()
+        self.cam_host = tk.StringVar(value='192.168.1.100')
+        self.cam_port = tk.StringVar(value='554')
+        self.cam_user = tk.StringVar(value='admin')
+        # Password is deliberately not embedded in the project or its EXE.
+        self.cam_password = tk.StringVar(value=os.environ.get('USV_CAMERA_PASSWORD', ''))
+        self.cam_mode = tk.StringVar(value=RTSP_MODES[0])
+        self.cam_profile = tk.StringVar(value='2')
+        self.cam_custom_template = tk.StringVar(value='rtsp://{host}:{port}/{channel}/profile{profile}/media.smp')
+        self.cam_quality = tk.StringVar(value='중간')
+        self.cam_codec = tk.StringVar(value='H.264')
+        self.cam_target_fps = tk.StringVar(value='30')
+        self.cam_decoder = tk.StringVar(value='자동')
+        self.cam_status = tk.StringVar(value='● 소스 FPS는 카메라 프로필 설정에 따름 · 최대 30 fps')
+        self._camera_last_settings = None
+        self._camera_apply_pending = False
+        self._camera_results = queue.Queue()
+        self.cam_display_count = [0] * 4
+        self.cam_display_fps = [0.0] * 4
+        self._camera_display_last = time.monotonic()
+        self.cam_fps_vars = [tk.StringVar(value='대기') for _ in range(4)]
+        self.cam_canvases = []
+        self.cam_canvas_items = []
+        self.cam_images = [None] * 4
+        self.cam_last_sequences = [-1] * 4
+        self.cam_last_status = [''] * 4
+        self._camera_ui_last_status_time = 0.0
+        self._build()
+        self._update_widgets()
+        root.bind_all('<KeyPress>', self._key_down, add='+')
+        root.bind_all('<KeyRelease>', self._key_up, add='+')
+        root.bind('<FocusOut>', self._focus_out, add='+')
+        root.protocol('WM_DELETE_WINDOW', self._exit)
+        root.after(self.settings.interval_ms, self._control_tick)
+        root.after(70, self._poll_network)
+        root.after(40, self._logging_tick)
+        root.after(33, self._camera_tick)
+        self._log('준비 완료. TCP 연결 → 텔레메트리 수신 → Manual ON → 키보드 운용')
+
+    def _build(self) -> None:
+        outer = tk.Frame(self.root, bg=BG)
+        outer.pack(fill='both', expand=True)
+
+        top = tk.Frame(outer, bg=NAVY, padx=18, pady=8)
+        top.pack(fill='x')
+        lbl(top, 'USV  |  MANUAL CONTROL', size=17, bold=True, color=WHITE, bg=NAVY).pack(side='left')
+        lbl(top, 'GPS MAP  ·  MANUAL  ·  10 Hz LOG  ·  4CH VIDEO',
+            size=9, color='#9bb1ca', bg=NAVY).pack(side='left', padx=18)
+        self.status_badge = lbl(top, textvariable=self.conn_text, size=10,
+                                bold=True, color='#fca5a5', bg=NAVY)
+        self.status_badge.pack(side='right', padx=(12, 0))
+
+        connection = tk.Frame(outer, bg=WHITE, padx=17, pady=6,
+                              highlightbackground=BORDER, highlightthickness=1)
+        connection.pack(fill='x')
+        lbl(connection, '제어 TCP', bold=True, size=9).pack(side='left')
+        self.host_entry = ttk.Entry(connection, width=16, textvariable=self.host)
+        self.host_entry.pack(side='left', padx=(12, 5))
+        lbl(connection, ':', size=9).pack(side='left')
+        self.port_entry = ttk.Entry(connection, width=6, textvariable=self.port)
+        self.port_entry.pack(side='left', padx=(4, 10))
+        self._buttons['connect'] = button(connection, 'TCP 연결', self._connect, color=BLUE, fg=WHITE)
+        self._buttons['connect'].pack(side='left', padx=3)
+        self._buttons['disconnect'] = button(connection, '연결 해제', self._disconnect, color='#e2e8f0')
+        self._buttons['disconnect'].pack(side='left', padx=3)
+        lbl(connection, '47B 제어 송신  /  55B 상태 수신  |  카메라 RTSP는 별도 연결',
+            color=DIM, size=9).pack(side='right')
+
+        main = tk.Frame(outer, bg=BG, padx=10, pady=9)
+        main.pack(fill='both', expand=True)
+        main.grid_columnconfigure(0, weight=36, minsize=540)
+        main.grid_columnconfigure(1, weight=18, minsize=320)
+        main.grid_columnconfigure(2, weight=37, minsize=555)
+        main.grid_rowconfigure(0, weight=1)
+
+        # Keep v3.2 GIS map and overlays intact; only panel geometry changes.
+        map_card = tk.Frame(main, bg=WHITE, highlightbackground=BORDER,
+                            highlightthickness=1)
+        map_card.grid(row=0, column=0, sticky='nsew', padx=(0, 7))
+        map_card.grid_columnconfigure(0, weight=1)
+        map_card.grid_rowconfigure(3, weight=1)
+        map_title = tk.Frame(map_card, bg=WHITE, padx=10, pady=5)
+        map_title.grid(row=0, column=0, sticky='ew')
+        lbl(map_title, '실시간 플랫폼 위치 / 자세', size=11, bold=True).pack(side='left')
+        lbl(map_title, textvariable=self.waypoint_status, size=9,
+            color='#9a3412').pack(side='right')
+        map_actions = tk.Frame(map_card, bg=WHITE, padx=8, pady=1)
+        map_actions.grid(row=1, column=0, sticky='ew')
+        for title, command, color, fg in (
+            ('마지막 점 취소', lambda: self.map.undo_waypoint(), '#ffedd5', '#9a3412'),
+            ('경로 전체 삭제', lambda: self.map.clear_waypoints(), '#fee2e2', '#9f1239'),
+            ('GPS 따라가기', lambda: self.map.set_follow(True), '#dbeafe', '#1d4ed8'),
+            ('GPS 궤적 삭제', lambda: self.map.clear_path(), '#e2e8f0', TEXT)):
+            b = button(map_actions, title, command, color=color, fg=fg)
+            b.configure(font=('맑은 고딕', 8, 'bold'), padx=7, pady=5)
+            b.pack(side='left', padx=(0, 3))
+        chart_bar = tk.Frame(map_card, bg='#eef6fc', padx=9, pady=4)
+        chart_bar.grid(row=2, column=0, sticky='ew')
+        b = button(chart_bar, '지도/해도 불러오기', self._import_chart,
+                   color='#dbeafe', fg='#1d4ed8')
+        b.configure(font=('맑은 고딕', 8, 'bold'), padx=7, pady=5)
+        b.pack(side='left')
+        b = button(chart_bar, '기본지도(OSM)', self._restore_osm, color=WHITE)
+        b.configure(font=('맑은 고딕', 8, 'bold'), padx=7, pady=5)
+        b.pack(side='left', padx=(5, 8))
+        lbl(chart_bar, textvariable=self.chart_status, size=8, color=DIM,
+            bg='#eef6fc').pack(side='left')
+        self.map = MapCanvas(map_card, on_waypoint_change=self._waypoint_changed)
+        self.map.grid(row=3, column=0, sticky='nsew')
+        plus = button(self.map, '+', lambda: self.map.set_zoom(self.map.zoom + 1),
+                      color=WHITE, width=2)
+        minus = button(self.map, '−', lambda: self.map.set_zoom(self.map.zoom - 1),
+                       color=WHITE, width=2)
+        plus.place(relx=1, x=-10, y=10, anchor='ne')
+        minus.place(relx=1, x=-10, y=48, anchor='ne')
+        map_foot = tk.Frame(map_card, bg=WHITE, padx=9, pady=4)
+        map_foot.grid(row=4, column=0, sticky='ew')
+        lbl(map_foot, '클릭: 점 추가  ·  빨강: 선택 경로  ·  파랑: GPS 궤적',
+            size=8, color=DIM).pack(side='left')
+
+        side = tk.Frame(main, bg=WHITE, highlightbackground=BORDER,
+                        highlightthickness=1, padx=10, pady=9)
+        side.grid(row=0, column=1, sticky='nsew', padx=(0, 7))
+        lbl(side, 'MANUAL / 직접 조종', size=12, bold=True).pack(anchor='w')
+        lbl(side, 'W/S 전후진   A/D 횡이동   Q/E 선회', size=8, color=DIM).pack(anchor='w', pady=(2, 8))
+        action_row = tk.Frame(side, bg=WHITE)
+        action_row.pack(fill='x', pady=(2, 6))
+        self._buttons['arm'] = button(action_row, 'MANUAL ON', self._arm,
+                                     color=TEAL, fg=WHITE)
+        self._buttons['arm'].pack(side='left', expand=True, fill='x', padx=(0, 3))
+        self._buttons['stop'] = button(action_row, 'STOP', self._emergency_stop,
+                                      color=DANGER, fg=WHITE)
+        self._buttons['stop'].pack(side='left', expand=True, fill='x', padx=(3, 0))
+        switch_row = tk.Frame(side, bg=WHITE)
+        switch_row.pack(fill='x', pady=(0, 6))
+        self._buttons['relay'] = button(switch_row, 'Relay OFF', self._toggle_relay,
+                                       color='#e2e8f0')
+        self._buttons['relay'].pack(side='left', fill='x', expand=True, padx=(0, 3))
+        self._buttons['esc'] = button(switch_row, 'ESC OFF', self._toggle_esc,
+                                     color='#e2e8f0')
+        self._buttons['esc'].pack(side='left', fill='x', expand=True)
+
+        config = tk.Frame(side, bg='#f6f9fc', padx=8, pady=8)
+        config.pack(fill='x', pady=(2, 8))
+        lbl(config, '속도 / 복합 보정', size=9, bold=True, bg='#f6f9fc').grid(
+            row=0, column=0, columnspan=4, sticky='w', pady=(0, 4))
+        for col, (heading, var, width) in enumerate((('Limit', self.speed_limit, 7),
+                                                   ('Gain', self.speed_gain, 5),
+                                                   ('보정 %', self.yaw_ratio, 6))):
+            slot = tk.Frame(config, bg='#f6f9fc')
+            slot.grid(row=1, column=col, sticky='w', padx=(0, 4))
+            lbl(slot, heading, bg='#f6f9fc', size=8, color=DIM).pack(anchor='w')
+            ttk.Entry(slot, textvariable=var, width=width).pack(anchor='w', pady=2)
+        config.grid_columnconfigure(3, weight=1)
+        b = button(config, '적용', self._apply_settings, color='#dbeafe', fg='#1d4ed8')
+        b.configure(font=('맑은 고딕', 8, 'bold'), padx=6)
+        b.grid(row=1, column=3, sticky='se')
+        hold_line = tk.Frame(config, bg='#f6f9fc')
+        hold_line.grid(row=2, column=0, columnspan=4, sticky='ew', pady=(6, 0))
+        tk.Checkbutton(hold_line, text='INS 직진 헤딩 유지', variable=self.hold_enabled,
+                       command=self._set_hold_mode, bg='#f6f9fc', fg=TEAL,
+                       activebackground='#f6f9fc', selectcolor=WHITE,
+                       font=('맑은 고딕', 8, 'bold'), padx=0, pady=0).pack(side='left')
+        lbl(hold_line, 'P %/°', size=8, bg='#f6f9fc', color=DIM).pack(side='left', padx=(8,3))
+        ttk.Entry(hold_line, width=5, textvariable=self.hold_strength).pack(side='left')
+        lbl(config, textvariable=self.hold_info, size=8, bg='#f6f9fc', color=DIM).grid(
+            row=3, column=0, columnspan=4, sticky='w', pady=(3, 0))
+
+        keys = tk.Frame(side, bg=WHITE)
+        keys.pack(pady=(6, 7), anchor='center')
+        for key, (r, c) in {'Q':(0,0), 'W':(0,1), 'E':(0,2),
+                             'A':(1,0), 'S':(1,1), 'D':(1,2)}.items():
+            sub = tk.Frame(keys, bg='#e2e8f0', padx=1, pady=1)
+            sub.grid(row=r, column=c, padx=3, pady=3)
+            k = lbl(sub, key, size=15, bold=True, color=TEXT, bg='#eef2f7',
+                    width=4, height=2)
+            k.pack()
+            self._key_panels[key] = k
+        lbl(side, 'W/S+Q/E: 선회  ·  W/S+A/D: 대각',
+            size=8, color=TEAL).pack(anchor='center', pady=(0, 3))
+        lbl(side, '최대 2키 동시 조작', size=8, color=DIM).pack(anchor='center', pady=(0, 6))
+
+        axes = tk.Frame(side, bg='#f6f9fc', padx=7, pady=8)
+        axes.pack(fill='x')
+        for col, (name, title) in enumerate((('surge','SURGE'), ('sway','SWAY'),
+                                            ('heading','YAW'))):
+            axes.grid_columnconfigure(col, weight=1)
+            node = tk.Frame(axes, bg='#f6f9fc')
+            node.grid(row=0, column=col, sticky='ew')
+            lbl(node, title, color=DIM, bg='#f6f9fc', size=8).pack()
+            lbl(node, textvariable=self.axis_vars[name], bold=True, size=12,
+                bg='#f6f9fc').pack()
+        self.man_indicator = lbl(side, textvariable=self.manual_text,
+                                 size=9, bold=True, color=DIM)
+        self.man_indicator.pack(anchor='center', pady=(10, 0))
+
+        camera = tk.Frame(main, bg=WHITE, highlightbackground=BORDER,
+                          highlightthickness=1, padx=8, pady=7)
+        camera.grid(row=0, column=2, sticky='nsew')
+        camera.grid_columnconfigure(0, weight=1)
+        camera.grid_rowconfigure(3, weight=0)
+        camera.grid_rowconfigure(4, weight=1)
+        camera_header = tk.Frame(camera, bg=WHITE)
+        camera_header.grid(row=0, column=0, sticky='ew', pady=(0, 5))
+        lbl(camera_header, 'CAMERA  /  PNM-9085RQZ1 · 4CH', size=11, bold=True).pack(side='left')
+        lbl(camera_header, textvariable=self.cam_status, size=8, color=DIM).pack(side='right')
+        cam_config = tk.Frame(camera, bg='#f6f9fc', padx=7, pady=5)
+        cam_config.grid(row=1, column=0, sticky='ew')
+        for col, (title, variable, width, show) in enumerate((
+                ('카메라 IP', self.cam_host, 15, None),
+                ('RTSP 포트', self.cam_port, 6, None),
+                ('계정', self.cam_user, 8, None),
+                ('비밀번호', self.cam_password, 11, '●'))):
+            slot = tk.Frame(cam_config, bg='#f6f9fc')
+            slot.grid(row=0, column=col, padx=(0, 6), sticky='w')
+            lbl(slot, title, size=8, color=DIM, bg='#f6f9fc').pack(anchor='w')
+            ttk.Entry(slot, width=width, textvariable=variable,
+                      show=show or '').pack(anchor='w')
+        cam_settings = tk.Frame(camera, bg='#f6f9fc', padx=7, pady=3)
+        cam_settings.grid(row=2, column=0, sticky='ew', pady=(0, 6))
+        lbl(cam_settings, 'RTSP 타입', bg='#f6f9fc', size=8, color=DIM).pack(side='left')
+        choice = ttk.Combobox(cam_settings, textvariable=self.cam_mode, values=RTSP_MODES,
+                              state='readonly', width=12)
+        choice.pack(side='left', padx=(4, 7))
+        choice.bind('<<ComboboxSelected>>', self._mode_changed)
+        lbl(cam_settings, '프로필', bg='#f6f9fc', size=8, color=DIM).pack(side='left')
+        ttk.Entry(cam_settings, textvariable=self.cam_profile, width=3).pack(side='left', padx=(4, 7))
+        self._buttons['camera_start'] = button(cam_settings, '4CH 영상 연결', self._start_cameras,
+                                               color=BLUE, fg=WHITE)
+        self._buttons['camera_start'].configure(font=('맑은 고딕', 8, 'bold'), padx=8, pady=5)
+        self._buttons['camera_start'].pack(side='left', padx=(0, 4))
+        self._buttons['camera_stop'] = button(cam_settings, '중지', self._stop_cameras,
+                                              color='#e2e8f0')
+        self._buttons['camera_stop'].configure(font=('맑은 고딕', 8, 'bold'), padx=8, pady=5)
+        self._buttons['camera_stop'].pack(side='left')
+        # Video stream selection changes application decoding immediately only on Connect.
+        # Encoder quality / codec / bitrate / real source FPS requires explicit SUNAPI Apply.
+        tuning = tk.Frame(camera, bg='#eef5fb', padx=7, pady=3)
+        tuning.grid(row=3, column=0, sticky='ew', pady=(0, 5))
+        for title, var, values, width in (
+                ('화질', self.cam_quality, tuple(QUALITY_PRESETS), 5),
+                ('FPS', self.cam_target_fps, FPS_OPTIONS, 4),
+                ('코덱', self.cam_codec, CODEC_OPTIONS, 6),
+                ('디코더', self.cam_decoder, BACKENDS, 6)):
+            lbl(tuning, title, size=8, color=DIM, bg='#eef5fb').pack(side='left', padx=(0, 2))
+            ttk.Combobox(tuning, textvariable=var, values=values,
+                         state='readonly', width=width).pack(side='left', padx=(0, 5))
+        self._buttons['camera_apply'] = button(tuning, '카메라 설정 적용', self._apply_camera_encoder,
+                                               color='#dbeafe', fg=TEXT)
+        self._buttons['camera_apply'].configure(font=('맑은 고딕', 8, 'bold'), padx=5, pady=4)
+        self._buttons['camera_apply'].pack(side='right')
+        cameras_grid = tk.Frame(camera, bg=WHITE)
+        cameras_grid.grid(row=4, column=0, sticky='nsew')
+        for i in range(2):
+            cameras_grid.grid_columnconfigure(i, weight=1, uniform='camera_cols')
+            cameras_grid.grid_rowconfigure(i, weight=1, uniform='camera_rows')
+        for idx, position in enumerate(LABELS):
+            r,c = divmod(idx, 2)
+            card = tk.Frame(cameras_grid, bg='#14263e', highlightbackground=BORDER,
+                            highlightthickness=1)
+            card.grid(row=r, column=c, sticky='nsew', padx=3, pady=3)
+            card.grid_columnconfigure(0, weight=1)
+            card.grid_rowconfigure(1, weight=1)
+            ch_head = tk.Frame(card, bg='#21344e', padx=7, pady=4)
+            ch_head.grid(row=0, column=0, sticky='ew')
+            lbl(ch_head, f'CH{idx+1}   {position}', size=9, bold=True,
+                bg='#21344e', color=WHITE).pack(side='left')
+            lbl(ch_head, textvariable=self.cam_fps_vars[idx], size=8,
+                bg='#21344e', color='#afc4d8').pack(side='right')
+            canvas = tk.Canvas(card, bg='#111c2a', bd=0, highlightthickness=0,
+                               width=280, height=164)
+            canvas.grid(row=1, column=0, sticky='nsew')
+            canvas.bind('<Configure>', lambda e, i=idx: self._resize_camera_canvas(i))
+            img = canvas.create_image(0, 0, anchor='center')
+            canvas.create_text(8, 12, anchor='nw', text='영상 연결 대기',
+                               font=('맑은 고딕', 10), fill='#9aafc5', tags='placeholder')
+            self.cam_canvases.append(canvas)
+            self.cam_canvas_items.append(img)
+
+        lower = tk.Frame(outer, bg=BG, padx=10, pady=5)
+        lower.pack(fill='x')
+        lower.grid_columnconfigure(0, weight=3)
+        lower.grid_columnconfigure(1, weight=2)
+        telemetry = tk.Frame(lower, bg=WHITE, padx=10, pady=7,
+                              highlightbackground=BORDER, highlightthickness=1)
+        telemetry.grid(row=0, column=0, sticky='nsew', padx=(0, 7))
+        lbl(telemetry, 'PLATFORM  /  수신 데이터', bold=True, size=10).grid(
+            row=0, column=0, columnspan=6, sticky='w', pady=(0, 3))
+        items = [('latitude','위도'), ('longitude','경도'), ('yaw','Yaw (°)'),
+                 ('speed','속도'), ('pitch','Pitch (°)'), ('roll','Roll (°)'),
+                 ('thruster_rpm','RPM'), ('voltage','전압 (V)'),
+                 ('current','전류 (A)'), ('esc_temperature','ESC 온도'),
+                 ('battery_current','배터리 전류'), ('satellites','GNSS 위성')]
+        for i, (key, name) in enumerate(items):
+            r, c = divmod(i, 6)
+            slot = tk.Frame(telemetry, bg=WHITE)
+            slot.grid(row=r+1, column=c, sticky='w', padx=(0, 6), pady=2)
+            telemetry.grid_columnconfigure(c, weight=1)
+            lbl(slot, name, size=8, color=DIM).pack(anchor='w')
+            lbl(slot, textvariable=self.telemetry_vars[key], size=9,
+                bold=True).pack(anchor='w')
+        logs = tk.Frame(lower, bg=WHITE, padx=9, pady=6,
+                        highlightbackground=BORDER, highlightthickness=1)
+        logs.grid(row=0, column=1, sticky='nsew')
+        log_header = tk.Frame(logs, bg=WHITE)
+        log_header.pack(fill='x')
+        lbl(log_header, '운용 로그 / 데이터 기록', bold=True, size=10).pack(side='left')
+        self._buttons['record'] = button(log_header, '● LOG 시작', self._toggle_recording,
+                                         color='#dcfce7', fg='#166534')
+        self._buttons['record'].configure(font=('맑은 고딕', 8, 'bold'), padx=8, pady=4)
+        self._buttons['record'].pack(side='right', padx=(4, 0))
+        b = button(log_header, '폴더', self._open_log_directory, color='#e2e8f0')
+        b.configure(font=('맑은 고딕', 8), padx=8, pady=4)
+        b.pack(side='right')
+        lbl(logs, textvariable=self.log_status, size=8, color=DIM).pack(anchor='w')
+        entry_line = tk.Frame(logs, bg=WHITE)
+        entry_line.pack(fill='x', pady=(3, 1))
+        lbl(entry_line, '좌표 일괄 입력  (1:위도,경도;2:위도,경도;...)',
+            size=8, color=DIM).pack(side='left')
+        insert_button = button(entry_line, '좌표 적용', self._apply_coordinate_route,
+                               color='#fee2e2', fg='#b91c1c')
+        insert_button.configure(font=('맑은 고딕', 8, 'bold'), padx=6, pady=2)
+        insert_button.pack(side='right')
+        self.coord_input = tk.Text(logs, height=2, wrap='word', font=('Consolas', 9),
+                                   borderwidth=1, relief='solid', bg='#f8fafc', fg=TEXT)
+        self.coord_input.pack(fill='x', pady=(1, 2))
+        self.log_text = tk.Text(logs, height=3, wrap='word', font=('Consolas', 8),
+                                borderwidth=0, relief='flat', bg='#f8fafc',
+                                fg=TEXT, state='disabled')
+        self.log_text.pack(fill='both', expand=True, pady=(3, 0))
+        lbl(outer, 'PNM-9085RQZ1: 카메라 최대 30fps/CH, 영상 표시 최대 30Hz. RTSP는 제어 TCP와 분리되어 있으며 카메라 실패 시에도 조종 가능.',
+            color=DIM, size=8, bg=BG).pack(anchor='w', padx=15, pady=(0, 5))
+
+    def _mode_changed(self, _event=None) -> None:
+        if self.cam_mode.get() == '사용자 지정':
+            value = simpledialog.askstring('RTSP 주소 템플릿',
+                '채널 번호: {channel}=0~3, {channel1}=1~4\n'
+                '호스트: {host}, 포트: {port}, 프로필: {profile}\n'
+                '비밀번호는 넣지 마세요(로그인 입력란 값을 자동 적용).',
+                initialvalue=self.cam_custom_template.get(), parent=self.root)
+            if value:
+                self.cam_custom_template.set(value)
+
+    def _camera_settings(self) -> CameraSettings:
+        preset = QUALITY_PRESETS[self.cam_quality.get()]
+        pw, ph = preset['preview']
+        config = CameraSettings(host=self.cam_host.get().strip(),
+                                port=int(self.cam_port.get()),
+                                username=self.cam_user.get().strip(),
+                                password=self.cam_password.get(),
+                                mode=self.cam_mode.get(),
+                                profile=int(self.cam_profile.get()),
+                                custom_template=self.cam_custom_template.get(),
+                                preview_width=pw, preview_height=ph,
+                                quality=self.cam_quality.get(),
+                                codec=self.cam_codec.get(),
+                                target_fps=int(self.cam_target_fps.get()),
+                                backend=self.cam_decoder.get())
+        config.validate()
+        return config
+
+    def _start_cameras(self) -> None:
+        try:
+            config = self._camera_settings()
+            self.camera_manager.start(config)
+        except (ValueError, OSError) as exc:
+            messagebox.showerror('카메라 설정 오류', str(exc), parent=self.root)
+            return
+        self._camera_last_settings = config
+        self.cam_last_sequences = [-1] * 4
+        self.cam_last_status = [''] * 4
+        self.cam_images = [None] * 4
+        self._camera_display_last = time.monotonic()
+        self.cam_display_count = [0]*4
+        self.cam_display_fps = [0.0]*4
+        self.cam_status.set('● 4CH 연결 중 · 실측 fps 확인')
+        self._log(f'RTSP 4CH 접속 · {config.host} · 프로필 {config.profile} · '
+                  f'{config.quality}/{config.codec}/{config.target_fps}fps · {config.backend}')
+        self.root.focus_set()
+
+    def _apply_camera_encoder(self) -> None:
+        """Explicit destructive camera-side change, never applied on UI selection alone."""
+        if self._camera_apply_pending:
+            return
+        try:
+            config = self._camera_settings()
+        except (ValueError, OSError) as exc:
+            messagebox.showerror('카메라 설정 오류', str(exc), parent=self.root)
+            return
+        if config.mode != '한화 멀티센서':
+            messagebox.showwarning('SUNAPI 지원 범위', '카메라 직접 설정은 한화 멀티센서 모드에서만 지원합니다.', parent=self.root)
+            return
+        preset = QUALITY_PRESETS[config.quality]
+        size = '×'.join(map(str, preset['source']))
+        txt = (f'원격 카메라 CH1~CH4의 프로필 {config.profile}를 변경합니다.\n'
+               f'영상: {config.codec} / {size} / {config.target_fps}fps / '
+               f'{preset["bitrate_kbps"]}kbps(CBR, CH당)\n\n'
+               '설정은 카메라에 저장되며 다른 녹화기/사용자의 영상에도 영향을 줄 수 있습니다.\n'
+               '실패할 경우 일부 채널만 변경될 수 있습니다. 진행하시겠습니까?')
+        if not messagebox.askyesno('카메라 프로필 실제 변경', txt, parent=self.root):
+            return
+        self._camera_apply_pending = True
+        self._buttons['camera_apply'].configure(state='disabled')
+        self._log('카메라 원격 비디오 프로필 변경 요청 (USV TCP/Manual 제어는 유지)')
+        def task():
+            try:
+                channels = apply_camera_profile(config)
+                result = ('ok', f'{len(channels)}개 채널 카메라 설정 요청 성공. 실제 수신 FPS/해상도를 확인하세요.')
+            except CameraConfigError as exc:
+                result = ('error', str(exc))
+            except Exception:
+                result = ('error', 'SUNAPI 접속 또는 설정 실패 (카메라 웹 설정을 확인하세요).')
+            self._camera_results.put(result)
+        threading.Thread(target=task, daemon=True, name='SUNAPI-profile',).start()
+        self.root.focus_set()
+
+    def _encoder_apply_finished(self, result) -> None:
+        self._camera_apply_pending = False
+        self._buttons['camera_apply'].configure(state='normal')
+        status, text = result
+        self._log(text)
+        if status == 'ok':
+            messagebox.showinfo('카메라 설정', text + '\n영상 연결 버튼으로 다시 연결하세요.', parent=self.root)
+        else:
+            messagebox.showwarning('카메라 설정 실패', text, parent=self.root)
+
+    def _stop_cameras(self) -> None:
+        self.camera_manager.stop()
+        self.cam_status.set('● 영상 중지')
+        for i, canvas in enumerate(self.cam_canvases):
+            self.cam_fps_vars[i].set('중지')
+            canvas.itemconfigure(self.cam_canvas_items[i], image='')
+            canvas.delete('overlay')
+            canvas.itemconfigure('placeholder', text='영상 중지')
+            self.cam_images[i] = None
+        self._log('4채널 영상 중지 (TCP 제어는 유지)')
+        self.root.focus_set()
+
+    def _resize_camera_canvas(self, index: int) -> None:
+        canvas = self.cam_canvases[index]
+        canvas.coords(self.cam_canvas_items[index], canvas.winfo_width()/2, canvas.winfo_height()/2)
+
+    def _paint_camera_frame(self, index: int, frame) -> None:
+        """Main Tk thread: reuse PhotoImage via paste; skip PhotoImage allocation/frame."""
+        from PIL import Image, ImageTk
+        canvas = self.cam_canvases[index]
+        width = max(1, canvas.winfo_width())
+        height = max(1, canvas.winfo_height())
+        img = Image.fromarray(frame, mode='RGB')
+        ratio = min(width/img.width, height/img.height)
+        out_w = max(1, round(img.width*ratio))
+        out_h = max(1, round(img.height*ratio))
+        if (img.width,img.height) != (out_w,out_h):
+            img = img.resize((out_w,out_h), Image.Resampling.BILINEAR)
+        old = self.cam_images[index]
+        if old is not None and old.width() == out_w and old.height() == out_h:
+            old.paste(img)  # far less Tk allocation/churn than creating a new photo
+        else:
+            photo = ImageTk.PhotoImage(img, master=self.root)
+            self.cam_images[index] = photo
+            canvas.itemconfigure(self.cam_canvas_items[index], image=photo)
+        canvas.coords(self.cam_canvas_items[index], width/2, height/2)
+        canvas.itemconfigure('placeholder', text='')
+        self.cam_display_count[index] += 1
+
+    def _camera_tick(self) -> None:
+        if self._exiting:
+            return
+        now = time.monotonic()
+        while True:
+            try:
+                outcome = self._camera_results.get_nowait()
+            except queue.Empty:
+                break
+            self._encoder_apply_finished(outcome)
+        if self.camera_manager.workers:
+            for idx, worker in enumerate(self.camera_manager.workers):
+                frame, seq, state, fps, source_fps = worker.snapshot(self.cam_last_sequences[idx])
+                # A slow GUI displays the newest available frame; intermediate frames
+                # are dropped without backlog, never delaying Manual commands.
+                diag = worker.diagnostics()
+                if state == '영상 수신 중' and diag['age_s'] is not None and diag['age_s'] > 2.0:
+                    state = '영상 지연 · 재수신 대기'
+                if frame is not None and state == '영상 수신 중':
+                    self.cam_last_sequences[idx] = seq
+                    self._paint_camera_frame(idx, frame)
+                elif state != '영상 수신 중' and state != self.cam_last_status[idx]:
+                    canvas = self.cam_canvases[idx]
+                    canvas.itemconfigure(self.cam_canvas_items[idx], image='')
+                    canvas.itemconfigure('placeholder', text=state)
+                    self.cam_images[idx] = None
+                self.cam_last_status[idx] = state
+            if now - self._camera_display_last >= 1.0:
+                elapsed = now - self._camera_display_last
+                self.cam_display_fps = [v/elapsed for v in self.cam_display_count]
+                self.cam_display_count = [0]*4
+                self._camera_display_last = now
+            if now - self._camera_ui_last_status_time >= 0.6:
+                self._camera_ui_last_status_time = now
+                active = 0
+                parts = []
+                for i, worker in enumerate(self.camera_manager.workers):
+                    diag = worker.diagnostics()
+                    if diag['state'] == '영상 수신 중':
+                        active += 1
+                        self.cam_fps_vars[i].set(f"수신 {diag['decoded_fps']:.0f} · 표시 {self.cam_display_fps[i]:.0f}fps")
+                        parts.append(diag['source_size'])
+                    else:
+                        self.cam_fps_vars[i].set(diag['state'])
+                first = next((w.diagnostics() for w in self.camera_manager.workers
+                              if w.diagnostics()['state'] == '영상 수신 중'), None)
+                source = (f"{first['source_size']} {first['codec']}" if first else '스트림 대기')
+                total_mbps = sum(w.diagnostics()['bitrate_kbps'] for w in self.camera_manager.workers) / 1000
+                rate = f' · 영상 데이터 약 {total_mbps:.1f}Mbps' if total_mbps > 0 else ''
+                self.cam_status.set(f'● {active}/4 · {source}{rate}')
+        self.root.after(33, self._camera_tick)
+
+    def _import_chart(self) -> None:
+        """Open only formats actually interpreted by chart_layers, with no CRS guesses."""
+        file=filedialog.askopenfilename(
+            parent=self.root, title='지리참조 지도 / 해도 선택 (HYPACK 호환 형식)',
+            filetypes=[('지원 해도', '*.tif *.tiff *.png *.jpg *.jpeg *.shp *.dxf'),
+                       ('GeoTIFF', '*.tif *.tiff'), ('지리참조 이미지', '*.png *.jpg *.jpeg'),
+                       ('ESRI Shapefile', '*.shp'), ('DXF 해도', '*.dxf'),
+                       ('모든 파일', '*.*')])
+        if not file:
+            self.root.focus_set()
+            return
+        def ask_crs(filename: str):
+            return simpledialog.askstring('해도 좌표계 확인',
+                f'{filename}에 좌표계 정보(.prj / GeoTIFF EPSG)가 없습니다.\n'
+                '해도의 실제 좌표계 EPSG 코드를 입력하세요.\n'
+                '예: EPSG:4326 또는 EPSG:32652\n'
+                '정확한 코드를 모르면 취소하고 HYPACK에서 확인하세요.',
+                parent=self.root)
+        try:
+            chart=load_chart(file,request_crs=ask_crs)
+        except Exception as exc:
+            messagebox.showerror('지도/해도 불러오기 오류', str(exc),parent=self.root)
+            self._log(f'해도 불러오기 실패: {exc}')
+            self.root.focus_set()
+            return
+        self.map.use_chart(chart)
+        self.chart_status.set(f'불러온 해도: {chart.label}  /  {chart.crs}')
+        self._log(f'해도 전환: {chart.path.name}  /  CRS {chart.crs}  /  GPS 궤적 유지')
+        self.root.focus_set()
+
+    def _restore_osm(self) -> None:
+        self.map.use_chart(None)
+        self.chart_status.set('기본지도: OpenStreetMap / GPS 궤적 최대 60분')
+        self._log('기본지도(OSM) 복귀 · GNSS 궤적 및 선택 경로 유지')
+        self.root.focus_set()
+
+    def _log(self, message: str) -> None:
+        self.log_text.configure(state='normal')
+        self.log_text.insert('end', f'[{datetime.now():%H:%M:%S}] {message}\n')
+        self._log_count += 1
+        if self._log_count > 200:
+            self.log_text.delete('1.0', '31.0')
+            self._log_count -= 30
+        self.log_text.see('end')
+        self.log_text.configure(state='disabled')
+
+    def _apply_coordinate_route(self) -> None:
+        """Operator route-only feature, does not activate WP automatic navigation."""
+        raw = self.coord_input.get('1.0', 'end-1c')
+        try:
+            points = parse_ordered_coordinates(raw, max_points=self.map.waypoints.max_points)
+            self.map.replace_waypoints(points, fit=True)
+        except ValueError as exc:
+            messagebox.showerror('좌표 입력 오류', str(exc), parent=self.root)
+            return
+        self._log(f'좌표 입력 경로 적용 완료 · {len(points)}점 · 지도를 경로 영역에 맞춤')
+        self.root.focus_set()
+
+    def _set_hold_mode(self) -> None:
+        self.controller.set_heading_hold_enabled(self.hold_enabled.get())
+        self.hold_info.set('헤딩 유지: INS 유효값 필요' if self.hold_enabled.get() else '헤딩 유지: OFF')
+        self._log('INS 직진 헤딩 유지 ' + ('ON (INS가 없으면 자동 무보정)' if self.hold_enabled.get() else 'OFF'))
+        self.root.focus_set()
+
+    def _update_widgets(self) -> None:
+        self._buttons['connect'].configure(state='disabled' if self._connected else 'normal')
+        self._buttons['disconnect'].configure(state='normal' if self._connected else 'disabled')
+        self._buttons['arm'].configure(state='normal' if self._connected else 'disabled',
+                                        text='MANUAL OFF' if self.controller.enabled else 'MANUAL ON',
+                                        bg='#dbeafe' if self.controller.enabled else TEAL,
+                                        fg=TEXT if self.controller.enabled else WHITE)
+        for key in ('relay','esc'):
+            value = self.controller.relay if key == 'relay' else self.controller.esc
+            self._buttons[key].configure(text=f'{key.upper()} {"ON" if value else "OFF"}',
+                                          bg='#c6f6e8' if value else '#e2e8f0')
+        for key, widget in self._key_panels.items():
+            pressed = key in self.controller.pressed
+            widget.configure(bg='#67e8b7' if pressed else '#eef2f7',
+                             fg='#065f46' if pressed else TEXT)
+        self.manual_text.set('●  MANUAL ACTIVE' if self.controller.enabled else '●  MANUAL SAFE / OFF')
+        self.man_indicator.configure(fg=TEAL if self.controller.enabled else DIM)
+
+    def _connect(self) -> None:
+        host = self.host.get().strip()
+        try:
+            port = int(self.port.get())
+            if not host or port < 1 or port > 65535:
+                raise ValueError
+        except ValueError:
+            messagebox.showerror('TCP 설정 오류', '서버 주소 또는 포트를 확인하세요.')
+            return
+        self._emergency_stop(log=False)
+        self.last_telemetry_at = None
+        self.latest_telemetry = None
+        self.valid_yaw = False
+        try:
+            self.transport.connect(host, port)
+            self.conn_text.set('연결 시도 중...')
+            self._log(f'{host}:{port} TCP 접속 시도')
+        except RuntimeError as exc:
+            self._log(str(exc))
+
+    def _disconnect(self) -> None:
+        self._emergency_stop(log=False)
+        self.transport.close()
+        self._log('STOP 송신 요청 → 연결 해제')
+
+    def _arm(self) -> None:
+        if self.controller.enabled:
+            self._emergency_stop()
+            return
+        if not self._connected:
+            self._log('먼저 TCP 연결을 수행하세요.')
+            return
+        if self.last_telemetry_at is None or time.monotonic() - self.last_telemetry_at > 3.0:
+            self._log('B1 텔레메트리 수신이 없어 Manual 활성화를 차단했습니다.')
+            messagebox.showwarning('텔레메트리 대기',
+                                   '클라이언트로부터 B1 상태 패킷이 수신되어야 Manual ON이 가능합니다.')
+            return
+        if self.hold_enabled.get() and not self.valid_yaw:
+            self._log('INS Yaw 미수신: Manual은 가능하지만 직진 헤딩 보정은 자동 비활성화')
+        if not self._apply_settings(log=False):
+            return
+        self.controller.set_enabled(True)
+        self.root.focus_set()
+        self.transport.publish(self.controller.packet(), immediate=True)
+        self._update_widgets()
+        self._log('Manual ON · 전후진 선회 및 대각 이동 동시입력 가능')
+
+    def _emergency_stop(self, log: bool = True) -> None:
+        was_active = self.controller.enabled or bool(self.controller.pressed)
+        self.controller.emergency_stop()
+        self.controller.relay = False
+        self.controller.esc = False
+        for var in self.axis_vars.values():
+            var.set('0')
+        self.transport.publish(stop_packet(), immediate=True)
+        self._update_widgets()
+        if log and was_active:
+            self._log('긴급 STOP · 조종 및 Relay/ESC 논리상태 초기화')
+
+    def _apply_settings(self, log: bool = True) -> bool:
+        try:
+            settings = Settings(speed_limit=int(self.speed_limit.get()),
+                                speed_gain=int(self.speed_gain.get()),
+                                combined_yaw_ratio=float(self.yaw_ratio.get()) / 100.0,
+                                interval_ms=self.settings.interval_ms,
+                                hold_kp_ratio_per_degree=float(self.hold_strength.get()) / 100.0,
+                                hold_kd_ratio_per_dps=self.settings.hold_kd_ratio_per_dps,
+                                hold_max_ratio=self.settings.hold_max_ratio)
+            settings.validate()
+        except (ValueError, OverflowError) as exc:
+            messagebox.showerror('설정 오류', str(exc))
+            return False
+        self.settings = settings
+        self.controller.settings = settings
+        self.controller.set_heading_hold_enabled(self.hold_enabled.get())
+        if log:
+            self._log(f'설정 적용: Limit {settings.speed_limit} / Gain {settings.speed_gain} '
+                      f'/ 복합 보정 {settings.combined_yaw_ratio:.0%}'
+                      f'/ INS 헤딩 P {settings.hold_kp_ratio_per_degree * 100:.1f}%/°')
+        self.root.focus_set()
+        return True
+
+    def _toggle_relay(self) -> None:
+        if not self.controller.enabled or not self._connected:
+            self._log('Relay는 연결 후 Manual ON 상태에서 변경할 수 있습니다.')
+            return
+        self.controller.relay = not self.controller.relay
+        self.transport.publish(self.controller.packet(), immediate=True)
+        self._update_widgets()
+        self._log(f'Relay {"ON" if self.controller.relay else "OFF"}')
+
+    def _toggle_esc(self) -> None:
+        if not self.controller.enabled or not self._connected:
+            self._log('ESC는 연결 후 Manual ON 상태에서 변경할 수 있습니다.')
+            return
+        self.controller.esc = not self.controller.esc
+        self.transport.publish(self.controller.packet(), immediate=True)
+        self._update_widgets()
+        self._log(f'ESC {"ON" if self.controller.esc else "OFF"}')
+
+    def _key_down(self, event: tk.Event) -> None:
+        if not self.controller.enabled or not self._connected:
+            return
+        if isinstance(event.widget, (tk.Entry, ttk.Entry, tk.Text, ttk.Spinbox)):
+            return
+        key = str(event.keysym).upper()
+        if key in CONTROL_KEYS:
+            was_pressed = key in self.controller.pressed
+            self.controller.key_down(key)
+            if not was_pressed and key in self.controller.pressed:
+                self._log(f'키 입력 +{key}')
+            # Third and further held keys are intentionally ignored.
+            self._update_widgets()
+
+    def _key_up(self, event: tk.Event) -> None:
+        key = str(event.keysym).upper()
+        if key in CONTROL_KEYS:
+            self.controller.key_up(key)
+            # Drop released axes immediately rather than wait for the periodic tick.
+            self.controller.step()
+            self.transport.publish(self.controller.packet(), immediate=True)
+            self._update_widgets()
+
+    def _focus_out(self, event: tk.Event) -> None:
+        if event.widget is self.root:
+            self.root.after(70, self._check_focus)
+
+    def _check_focus(self) -> None:
+        if not self._exiting and self.root.focus_get() is None and self.controller.enabled:
+            self._emergency_stop(log=False)
+            self._log('창 포커스 이탈 → 자동 STOP (재활성화 필요)')
+
+    def _control_tick(self) -> None:
+        if self._exiting:
+            return
+        if self.controller.enabled and (self.last_telemetry_at is None or
+                                         time.monotonic() - self.last_telemetry_at > 3.0):
+            self._emergency_stop(log=False)
+            self._log('B1 텔레메트리 3초 이상 끊김 → 자동 STOP')
+        if self.last_telemetry_at is None or time.monotonic()-self.last_telemetry_at > 0.6:
+            self.controller.invalidate_yaw()
+        self.controller.step()
+        self.hold_info.set('헤딩 유지: ' + self.controller.hold_status)
+        for name in self.axis_vars:
+            self.axis_vars[name].set(str(getattr(self.controller, name)))
+        if self._connected:
+            self.transport.publish(self.controller.packet())
+        self.root.after(self.settings.interval_ms, self._control_tick)
+
+    def _poll_network(self) -> None:
+        if self._exiting:
+            return
+        latest = None
+        for kind, value in self.transport.poll_events():
+            if kind == 'connected':
+                host, port = value
+                self._connected = True
+                self.conn_text.set(f'● 연결됨 · {host}:{port}')
+                self.status_badge.configure(fg='#86efac')
+                self._log('TCP 연결됨 · B1 텔레메트리 수신 대기')
+                self._update_widgets()
+            elif kind == 'disconnected':
+                self._connected = False
+                self._emergency_stop(log=False)
+                self.last_telemetry_at = None
+                self.latest_telemetry = None
+                self.valid_yaw = False
+                self.controller.invalidate_yaw()
+                self.conn_text.set('● 미연결')
+                self.status_badge.configure(fg='#fca5a5')
+                self._log('TCP 연결 해제 · 조종 비활성화')
+                self._update_widgets()
+            elif kind == 'error':
+                self._log(str(value))
+                if not self.transport.connected:
+                    self.conn_text.set('연결 오류')
+            elif kind == 'telemetry':
+                latest = value
+        if latest is not None:
+            self.latest_telemetry = latest
+            self.last_telemetry_at = time.monotonic()
+            self.valid_yaw = math.isfinite(latest.yaw)
+            if self.valid_yaw:
+                self.controller.set_measured_yaw(latest.yaw)
+            else:
+                self.controller.invalidate_yaw()
+            self.map.set_position(latest.latitude, latest.longitude, latest.yaw)
+            for key, var in self.telemetry_vars.items():
+                val = getattr(latest, key)
+                var.set(str(val) if key == 'satellites'
+                        else display_float(val, 6 if key in ('latitude', 'longitude') else 2))
+        self.root.after(70, self._poll_network)
+
+    def _record_context(self):
+        age = (time.monotonic() - self.last_telemetry_at
+               if self.last_telemetry_at is not None else None)
+        # Do not silently pass a very old B1 packet off as a live measurement.
+        telemetry = self.latest_telemetry if age is not None and age <= 3.0 else None
+        return telemetry, age, list(self.map.waypoints.points)
+
+    def _waypoint_changed(self, action, points, changed) -> None:
+        self.waypoint_status.set(f'선택점 {len(points)}개')
+        if action == 'REPLACE':
+            self._log(f'지도 경로 좌표 입력: {len(points)}점 교체')
+            detail = f'WAYPOINT_REPLACE {len(points)}'
+        elif changed is not None:
+            self._log(f'지도 경로 {action} · {changed[0]:.7f}, {changed[1]:.7f} · 총 {len(points)}점')
+            detail = f'WAYPOINT_{action} {changed[0]:.7f},{changed[1]:.7f}'
+        else:
+            self._log('지도 경로 전체 삭제')
+            detail = 'WAYPOINT_CLEAR'
+        if self.recorder.recording:
+            try:
+                latest, age, _ = self._record_context()
+                self.recorder.event(detail, latest, telemetry_age_s=age, ordered_points=points)
+            except OSError as exc:
+                self._logging_failed(exc)
+
+    def _toggle_recording(self) -> None:
+        if self.recorder.recording:
+            try:
+                old_path = self.recorder.stop()
+                self._log(f'10 Hz 로그 저장 완료 · {old_path} / {self.recorder.count} samples')
+            except OSError as exc:
+                self._log(f'로그 종료 오류: {exc}')
+            self._update_log_widgets()
+            return
+        try:
+            path = self.recorder.start()
+            latest, age, points = self._record_context()
+            self.recorder.event('RECORDING_START', latest, telemetry_age_s=age, ordered_points=points)
+            self._log(f'10 Hz 로그 기록 시작 · {path}')
+        except OSError as exc:
+            self._logging_failed(exc)
+            return
+        self._update_log_widgets()
+        self.root.focus_set()
+
+    def _update_log_widgets(self) -> None:
+        if self.recorder.recording:
+            self._buttons['record'].configure(text='■  LOG 종료', bg='#fee2e2', fg='#991b1b')
+            self.log_status.set(f'● REC 10 Hz · {self.recorder.count} samples · 날짜/시간/log.txt')
+        else:
+            self._buttons['record'].configure(text='●  LOG 시작', bg='#dcfce7', fg='#166534')
+            self.log_status.set('● 기록 대기  /  10 Hz  ·  날짜/시간/log.txt')
+
+    def _logging_failed(self, exc: Exception) -> None:
+        try: self.recorder.stop()
+        except OSError: pass
+        self._update_log_widgets()
+        self._log(f'로그 저장 실패: {exc}')
+        messagebox.showerror('로그 저장 오류', f'로그 기록이 중지되었습니다.\n{exc}')
+
+    def _logging_tick(self) -> None:
+        if self._exiting:
+            return
+        if self.recorder.recording:
+            try:
+                latest, age, points = self._record_context()
+                if self.recorder.sample_due(time.monotonic(), latest,
+                                            telemetry_age_s=age, ordered_points=points):
+                    self._update_log_widgets()
+            except OSError as exc:
+                self._logging_failed(exc)
+        self.root.after(25, self._logging_tick)
+
+    def _open_log_directory(self) -> None:
+        folder = self.recorder.path.parent if self.recorder.path else self.recorder.base_dir
+        folder.mkdir(parents=True, exist_ok=True)
+        try:
+            if os.name == 'nt':
+                os.startfile(str(folder))  # type: ignore[attr-defined]
+            elif sys.platform == 'darwin':
+                subprocess.Popen(['open', str(folder)])
+            else:
+                subprocess.Popen(['xdg-open', str(folder)])
+        except (OSError, ValueError) as exc:
+            self._log(f'폴더 위치: {folder} ({exc})')
+
+    def _exit(self) -> None:
+        try:
+            self.recorder.stop()
+        except OSError as exc:
+            self._log(f'로그 종료 오류: {exc}')
+        self._emergency_stop(log=False)
+        self.transport.close()
+        self.camera_manager.stop()
+        self._exiting = True
+        self.root.after(160, self.root.destroy)
+
+
+def main() -> None:
+    root = tk.Tk()
+    OperatorApp(root)
+    root.mainloop()
+
+
+if __name__ == '__main__':
+    main()
